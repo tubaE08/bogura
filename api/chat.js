@@ -35,6 +35,21 @@ export default async function handler(req, res) {
   const now = Math.floor(Date.now() / 1000);
 
   if (action === "find") {
+    // Check if another user already matched this visitor into an active room
+    const existingRoomId = await redis.get(`map:${vid}`);
+    if (existingRoomId) {
+      const existingRoom = await redis.get(`room:${existingRoomId}`);
+      if (existingRoom && (!existingRoom.left || !existingRoom.left.includes(vid))) {
+        return res.status(200).json({
+          ok: true,
+          status: "matched",
+          roomId: existingRoomId,
+          token: existingRoom.token || null
+        });
+      }
+      await redis.del(`map:${vid}`);
+    }
+
     const token = cleanToken(body.token);
 
     // Optional short-lived "Talk again" handshake (TTL 60s)
