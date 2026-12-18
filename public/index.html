@@ -168,6 +168,23 @@ document.getElementById("closeBanner").onclick = () => document.getElementById("
 const addSys = (t) => { const d = document.createElement("div"); d.className = "sys"; d.textContent = t; msgs.appendChild(d); msgs.scrollTop = msgs.scrollHeight; };
 const addMsg = (t, me) => { const d = document.createElement("div"); d.className = "m " + (me ? "me" : "them"); d.textContent = t; msgs.appendChild(d); msgs.scrollTop = msgs.scrollHeight; };
 
+function enterConnectedRoom(roomId, token) {
+  clearInterval(findTimer);
+  connected = true;
+  currentRoomId = roomId;
+  pairToken = token || null;
+  statusTxt.textContent = "Connected";
+  inp.disabled = false;
+  sendBtn.disabled = false;
+  inp.focus();
+  if (!msgs.querySelector(".sys")) {
+    addSys("Zero history: chat wipes after you both leave.");
+  }
+  clearInterval(pollTimer);
+  poll();
+  pollTimer = setInterval(poll, 1200);
+}
+
 async function poll() {
   if (!connected || !currentRoomId) return;
   const q = new URLSearchParams({ action: "poll", vid, roomId: currentRoomId, after: String(lastSeq) });
@@ -213,15 +230,17 @@ function startMatch(token = null) {
   const tick = async () => {
     const res = await postApi("find", token ? { token } : {});
     if (res.status === "matched" && res.roomId) {
-      clearInterval(findTimer);
-      connected = true;
-      currentRoomId = res.roomId;
-      pairToken = res.token || null;
-      statusTxt.textContent = "Connected";
-      inp.disabled = false; sendBtn.disabled = false; inp.focus();
-      addSys("Zero history: chat wipes after you both leave.");
-      poll();
-      pollTimer = setInterval(poll, 1200);
+      enterConnectedRoom(res.roomId, res.token);
+      return;
+    }
+
+    // Fallback check in case the peer already mapped this vid into an active room
+    const p = await fetch(`/api/chat?action=poll&vid=${encodeURIComponent(vid)}&after=0`).then(r => r.json());
+    if (typeof p.activeRooms === "number") {
+      document.getElementById("onlineCount").textContent = Math.max(2, p.activeRooms * 2 + 2).toLocaleString();
+    }
+    if (p.status === "active" && p.roomId) {
+      enterConnectedRoom(p.roomId, p.token);
     }
   };
   tick();
