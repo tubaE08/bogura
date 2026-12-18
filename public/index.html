@@ -147,11 +147,11 @@
 const vid = sessionStorage.getItem("ts_vid") || (crypto.randomUUID ? crypto.randomUUID() : "v_" + Math.random().toString(36).slice(2));
 sessionStorage.setItem("ts_vid", vid);
 
-let findTimer = null, pollTimer = null, lastSeq = 0, connected = false, pairToken = null;
+let findTimer = null, pollTimer = null, lastSeq = 0, connected = false, pairToken = null, currentRoomId = null;
 
 const postApi = (action, data = {}) => fetch("/api/chat?action=" + encodeURIComponent(action), {
   method: "POST",
-  body: new URLSearchParams({ vid, ...data })
+  body: new URLSearchParams({ vid, ...(currentRoomId ? { roomId: currentRoomId } : {}), ...data })
 }).then(r => r.json());
 
 const lobby = document.getElementById("lobby");
@@ -169,8 +169,10 @@ const addSys = (t) => { const d = document.createElement("div"); d.className = "
 const addMsg = (t, me) => { const d = document.createElement("div"); d.className = "m " + (me ? "me" : "them"); d.textContent = t; msgs.appendChild(d); msgs.scrollTop = msgs.scrollHeight; };
 
 async function poll() {
-  if (!connected) return;
-  const r = await fetch(`/api/chat?action=poll&vid=${encodeURIComponent(vid)}&after=${lastSeq}`).then(x => x.json());
+  if (!connected || !currentRoomId) return;
+  const q = new URLSearchParams({ action: "poll", vid, roomId: currentRoomId, after: String(lastSeq) });
+  const r = await fetch("/api/chat?" + q.toString()).then(x => x.json());
+
   if (typeof r.activeRooms === "number") {
     document.getElementById("onlineCount").textContent = Math.max(2, r.activeRooms * 2 + 2).toLocaleString();
   }
@@ -181,6 +183,7 @@ async function poll() {
   }
   if (r.status === "idle") {
     connected = false;
+    currentRoomId = null;
     clearInterval(pollTimer);
     inp.disabled = true; sendBtn.disabled = true;
     statusTxt.textContent = "Chat wiped";
@@ -199,7 +202,7 @@ async function poll() {
 
 function startMatch(token = null) {
   clearInterval(findTimer); clearInterval(pollTimer);
-  connected = false; lastSeq = 0; pairToken = token;
+  connected = false; lastSeq = 0; pairToken = token; currentRoomId = null;
   lobby.style.display = "none";
   chatView.style.display = "block";
   msgs.innerHTML = "";
@@ -209,14 +212,16 @@ function startMatch(token = null) {
 
   const tick = async () => {
     const res = await postApi("find", token ? { token } : {});
-    if (res.status === "matched") {
+    if (res.status === "matched" && res.roomId) {
       clearInterval(findTimer);
       connected = true;
+      currentRoomId = res.roomId;
       pairToken = res.token || null;
       statusTxt.textContent = "Connected";
       inp.disabled = false; sendBtn.disabled = false; inp.focus();
       addSys("Zero history: chat wipes after you both leave.");
-      pollTimer = setInterval(poll, 1300);
+      poll();
+      pollTimer = setInterval(poll, 1200);
     }
   };
   tick();
@@ -240,6 +245,7 @@ document.getElementById("leaveBtn").onclick = async () => {
   connected = false;
   clearInterval(findTimer); clearInterval(pollTimer);
   await postApi("leave");
+  currentRoomId = null;
   chatView.style.display = "none";
   lobby.style.display = "block";
 };
@@ -247,10 +253,10 @@ document.getElementById("leaveBtn").onclick = async () => {
 document.getElementById("form").onsubmit = async (e) => {
   e.preventDefault();
   const t = inp.value.trim();
-  if (!t || !connected) return;
+  if (!t || !connected || !currentRoomId) return;
   inp.value = "";
   addMsg(t, true);
-  const res = await postApi("send", { text: t });
+  const res = await postApi("send", { text: t, roomId: currentRoomId });
   if (res.seq) lastSeq = Math.max(lastSeq, res.seq);
 };
 </script>
