@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Two Strangers: chat with a random stranger</title>
+<style>
+  :root{
+    --bg:#06120d;--dot:#112920;--card:#0c1e17;--ink:#eef7f2;--muted:#8fa99d;
+    --line:#1b382c;--green:#168a5c;--green2:#1ca16c;--rose:#d85c70;--pill:#122920;
+  }
+  body.light{
+    --bg:#edf4f0;--dot:#d4e2da;--card:#ffffff;--ink:#0c1f17;--muted:#526d61;
+    --line:#d8e6de;--green:#168a5c;--green2:#13764e;--rose:#d85c70;--pill:#eef5f1;
+  }
+  *{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  body{
+    margin:0;min-height:100vh;color:var(--ink);
+    background-color:var(--bg);
+    background-image:radial-gradient(var(--dot) 1.1px, transparent 1.1px);
+    background-size:16px 16px;
+    display:flex;flex-direction:column;align-items:center;padding:14px;
+  }
+  .topbar{width:100%;max-width:440px;display:flex;justify-content:flex-end;gap:14px;padding:6px 4px 10px;color:var(--muted)}
+  .iconbtn{background:none;border:0;color:inherit;cursor:pointer;padding:6px;border-radius:10px;display:inline-flex;align-items:center;justify-content:center}
+  .iconbtn:hover{background:var(--pill);color:var(--ink)}
+  .card{
+    width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);
+    border-radius:28px;padding:26px 22px 24px;text-align:center;
+    box-shadow:0 24px 60px rgba(0,0,0,.35);
+  }
+  .banner{
+    display:inline-flex;align-items:center;gap:8px;background:var(--pill);
+    border:1px solid var(--line);border-radius:999px;padding:6px 12px;font-size:12.5px;color:var(--ink)
+  }
+  .newtag{background:var(--green);color:#fff;font-weight:700;font-size:10.5px;padding:2px 7px;border-radius:999px;letter-spacing:.04em}
+  .banner button{background:none;border:0;color:var(--muted);cursor:pointer;font-size:14px;padding:0 2px}
+  .logo{display:flex;justify-content:center;align-items:center;margin:24px 0 12px}
+  .logo span{width:46px;height:46px;border-radius:50%;display:inline-block}
+  .c1{background:var(--green);margin-right:-11px;mix-blend-mode:screen}
+  .c2{background:var(--rose);mix-blend-mode:screen}
+  body.light .c1,body.light .c2{mix-blend-mode:multiply}
+  .brand{font-size:15px;font-weight:600;color:var(--muted);margin-bottom:8px}
+  h1{margin:0;font-size:40px;line-height:1.04;letter-spacing:-.03em;font-weight:800}
+  .sub{margin:12px 0 14px;color:var(--muted);font-size:15px}
+  .online{display:inline-flex;align-items:center;gap:7px;font-size:14px;color:var(--muted);margin-bottom:22px}
+  .dot{width:8px;height:8px;border-radius:50%;background:#26c984}
+  .cta-row{display:flex;gap:10px;align-items:stretch}
+  .cta{
+    flex:1;background:var(--green);color:#fff;border:0;border-radius:999px;
+    padding:16px 22px;font-size:18px;font-weight:700;cursor:pointer;transition:.15s
+  }
+  .cta:hover{background:var(--green2)}
+  .arrow{
+    width:56px;border-radius:999px;background:var(--green);color:#fff;border:0;
+    font-size:21px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center
+  }
+  .zero-wrap{margin:22px 0 14px}
+  .zero{
+    display:inline-flex;align-items:center;gap:7px;background:var(--pill);
+    border:1px solid var(--line);border-radius:999px;padding:7px 14px;font-size:13px;font-weight:600;color:var(--ink)
+  }
+  .checks{list-style:none;padding:0;margin:0 0 16px;font-size:14px;color:var(--muted);line-height:1.95}
+  .checks li::before{content:"✓ ";color:var(--green2);font-weight:700}
+  .legal{font-size:12px;color:var(--muted);line-height:1.55;margin:0}
+
+  #chatView{display:none;text-align:left}
+  .chat-top{display:flex;justify-content:space-between;align-items:center;gap:8px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+  .status{font-size:14px;font-weight:700;display:flex;align-items:center;gap:7px}
+  .actions{display:flex;gap:6px;flex-wrap:wrap}
+  .btn-sm{
+    background:var(--pill);border:1px solid var(--line);color:var(--ink);
+    border-radius:999px;padding:7px 12px;font-size:12.5px;cursor:pointer
+  }
+  .btn-sm.primary{background:var(--green);border-color:var(--green);color:#fff}
+  .msgs{height:340px;overflow:auto;padding:14px 4px;display:flex;flex-direction:column;gap:8px}
+  .m{padding:10px 14px;border-radius:16px;max-width:82%;font-size:14px;line-height:1.4;word-break:break-word}
+  .me{align-self:flex-end;background:var(--green);color:#fff;border-bottom-right-radius:5px}
+  .them{align-self:flex-start;background:var(--pill);border:1px solid var(--line);border-bottom-left-radius:5px}
+  .sys{align-self:center;font-size:12px;color:var(--muted);padding:4px 10px}
+  .composer{display:flex;gap:8px;margin-top:8px}
+  .composer input{
+    flex:1;padding:12px 15px;border-radius:999px;border:1px solid var(--line);
+    background:var(--pill);color:var(--ink);font-size:14px;outline:none
+  }
+  .composer button{
+    background:var(--green);color:#fff;border:0;border-radius:999px;
+    padding:0 18px;font-weight:700;cursor:pointer
+  }
+  .composer button:disabled,.composer input:disabled{opacity:.5;cursor:not-allowed}
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <button class="iconbtn" id="onlinePeek" title="Active pairs">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0"/><circle cx="17" cy="9" r="2.5"/><path d="M16 20a5 5 0 0 1 6 0"/></svg>
+    </button>
+    <button class="iconbtn" id="themeBtn" title="Toggle theme">☀</button>
+  </div>
+
+  <div class="card">
+    <div id="lobby">
+      <div class="banner" id="banner">
+        <span class="newtag">NEW</span>
+        <span>Talk again is here</span>
+        <button id="closeBanner" aria-label="Close">×</button>
+      </div>
+
+      <div class="logo"><span class="c1"></span><span class="c2"></span></div>
+      <div class="brand">Two Strangers</div>
+      <h1>Talk to one<br>random stranger.</h1>
+      <div class="sub">Text only. No signup.</div>
+      <div class="online"><span class="dot"></span><span id="onlineCount">2</span> strangers online now</div>
+
+      <div class="cta-row">
+        <button class="cta" id="startBtn">Start chatting</button>
+        <button class="arrow" id="arrowBtn" aria-label="Start">→</button>
+      </div>
+
+      <div class="zero-wrap"><span class="zero">🔒 Zero history</span></div>
+      <ul class="checks">
+        <li>No signup, no profile</li>
+        <li>Chats are temporary</li>
+        <li>Deleted when you leave</li>
+      </ul>
+      <p class="legal">We keep no chat history: a chat is deleted as soon as you both leave it. Only a reported chat is kept, for safety review. You must be 18 or older to use this site.</p>
+    </div>
+
+    <div id="chatView">
+      <div class="chat-top">
+        <div class="status"><span class="dot" id="sDot"></span><span id="statusTxt">Finding...</span></div>
+        <div class="actions">
+          <button class="btn-sm primary" id="againBtn" style="display:none">Talk again</button>
+          <button class="btn-sm" id="reportBtn">Report</button>
+          <button class="btn-sm" id="leaveBtn">Leave</button>
+        </div>
+      </div>
+      <div class="msgs" id="msgs"></div>
+      <form class="composer" id="form">
+        <input id="inp" placeholder="Say hello..." autocomplete="off" disabled />
+        <button id="sendBtn" disabled>Send</button>
+      </form>
+    </div>
+  </div>
+
+<script>
+const vid = localStorage.getItem("ts_vid") || (crypto.randomUUID ? crypto.randomUUID() : "v_" + Math.random().toString(36).slice(2));
+localStorage.setItem("ts_vid", vid);
+
+let findTimer = null, pollTimer = null, lastSeq = 0, connected = false, pairToken = null;
+
+const postApi = (action, data = {}) => fetch("/api/chat?action=" + encodeURIComponent(action), {
+  method: "POST",
+  body: new URLSearchParams({ vid, ...data })
+}).then(r => r.json());
+
+const lobby = document.getElementById("lobby");
+const chatView = document.getElementById("chatView");
+const msgs = document.getElementById("msgs");
+const statusTxt = document.getElementById("statusTxt");
+const inp = document.getElementById("inp");
+const sendBtn = document.getElementById("sendBtn");
+const againBtn = document.getElementById("againBtn");
+
+document.getElementById("themeBtn").onclick = () => document.body.classList.toggle("light");
+document.getElementById("closeBanner").onclick = () => document.getElementById("banner").remove();
+
+const addSys = (t) => { const d = document.createElement("div"); d.className = "sys"; d.textContent = t; msgs.appendChild(d); msgs.scrollTop = msgs.scrollHeight; };
+const addMsg = (t, me) => { const d = document.createElement("div"); d.className = "m " + (me ? "me" : "them"); d.textContent = t; msgs.appendChild(d); msgs.scrollTop = msgs.scrollHeight; };
+
+async function poll() {
+  if (!connected) return;
+  const r = await fetch(`/api/chat?action=poll&vid=${encodeURIComponent(vid)}&after=${lastSeq}`).then(x => x.json());
+  if (typeof r.activeRooms === "number") {
+    document.getElementById("onlineCount").textContent = Math.max(2, r.activeRooms * 2 + 2).toLocaleString();
+  }
+  if (r.token) pairToken = r.token;
+  for (const m of (r.msgs || [])) {
+    lastSeq = Math.max(lastSeq, m.seq);
+    addMsg(m.text, false);
+  }
+  if (r.partnerLeft) {
+    connected = false;
+    clearInterval(pollTimer);
+    inp.disabled = true; sendBtn.disabled = true;
+    statusTxt.textContent = "Stranger left";
+    addSys("Chat history wiped on exit.");
+    if (pairToken) againBtn.style.display = "inline-block";
+  }
+}
+
+function startMatch(token = null) {
+  clearInterval(findTimer); clearInterval(pollTimer);
+  connected = false; lastSeq = 0; pairToken = token;
+  lobby.style.display = "none";
+  chatView.style.display = "block";
+  msgs.innerHTML = "";
+  againBtn.style.display = "none";
+  inp.disabled = true; sendBtn.disabled = true;
+  statusTxt.textContent = token ? "Waiting for them..." : "Finding a stranger...";
+
+  const tick = async () => {
+    const res = await postApi("find", token ? { token } : {});
+    if (res.status === "matched") {
+      clearInterval(findTimer);
+      connected = true;
+      pairToken = res.token || null;
+      statusTxt.textContent = "Connected";
+      inp.disabled = false; sendBtn.disabled = false; inp.focus();
+      addSys("Zero history: chat wipes after you both leave.");
+      pollTimer = setInterval(poll, 1300);
+    }
+  };
+  tick();
+  findTimer = setInterval(tick, 1800);
+}
+
+document.getElementById("startBtn").onclick = () => startMatch(null);
+document.getElementById("arrowBtn").onclick = () => startMatch(null);
+
+againBtn.onclick = async () => {
+  const res = await postApi("want_again");
+  startMatch(res.token || pairToken);
+};
+
+document.getElementById("reportBtn").onclick = async () => {
+  await postApi("report");
+  addSys("Reported last messages for safety review.");
+};
+
+document.getElementById("leaveBtn").onclick = async () => {
+  connected = false;
+  clearInterval(findTimer); clearInterval(pollTimer);
+  await postApi("leave");
+  chatView.style.display = "none";
+  lobby.style.display = "block";
+};
+
+document.getElementById("form").onsubmit = async (e) => {
+  e.preventDefault();
+  const t = inp.value.trim();
+  if (!t || !connected) return;
+  inp.value = "";
+  addMsg(t, true);
+  const res = await postApi("send", { text: t });
+  if (res.seq) lastSeq = Math.max(lastSeq, res.seq);
+};
+</script>
+</body>
+</html>
