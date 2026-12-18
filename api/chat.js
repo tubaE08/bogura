@@ -35,7 +35,6 @@ export default async function handler(req, res) {
   const now = Math.floor(Date.now() / 1000);
 
   if (action === "find") {
-    // Check if another user already matched this visitor into an active room
     const existingRoomId = await redis.get(`map:${vid}`);
     if (existingRoomId) {
       const existingRoom = await redis.get(`room:${existingRoomId}`);
@@ -52,7 +51,6 @@ export default async function handler(req, res) {
 
     const token = cleanToken(body.token);
 
-    // Optional short-lived "Talk again" handshake (TTL 60s)
     if (token) {
       const againKey = `again:${token}`;
       const again = await redis.get(againKey);
@@ -72,7 +70,6 @@ export default async function handler(req, res) {
       }
     }
 
-    // Atomic queue pop/set via Lua to prevent race conditions
     const queuedPeer = await redis.eval(
       `
       local q = redis.call("GET", KEYS[1])
@@ -132,6 +129,7 @@ export default async function handler(req, res) {
 
     const room = await redis.get(roomKey);
     if (!room) {
+      await redis.del(`map:${vid}`);
       return res.status(200).json({ ok: true, status: "idle", msgs: [], activeRooms });
     }
 
