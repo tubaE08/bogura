@@ -82,24 +82,27 @@
     </div>
   </div>
 
-<script>
-// Unique per-tab session ID so any two tabs/devices match cleanly
-const vid =
-  sessionStorage.getItem("ts_vid") ||
+<script type="module">
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+const SUPABASE_URL = "https://wired-garfish-203090.upstash.io";
+const SUPABASE_ANON_KEY = "gQAAAAAAAxlSAAIgcDE5MjkzNDE2MWRmYzE0YmViOWViOGExMTQ1ZmJhYjY2NA";
+const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+const uid =
+  sessionStorage.getItem("ts_uid") ||
   ("u_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now().toString(36));
-sessionStorage.setItem("ts_vid", vid);
+sessionStorage.setItem("ts_uid", uid);
 
-let roomId = null, nextIdx = 0, timer = null, connected = false, busy = false;
-
-const postApi = (action, data = {}) =>
-  fetch("/api/chat?action=" + encodeURIComponent(action), {
-    method: "POST",
-    body: new URLSearchParams({ vid, ...(roomId ? { roomId } : {}), ...data })
-  }).then(r => r.json());
+let lobbyCh = null;
+let roomCh = null;
+let roomId = null;
+let matched = false;
+let pairingBusy = false;
 
 const lobby = document.getElementById("lobby");
 const chatView = document.getElementById("chatView");
-const msgs = document.getElementById("msgs");
+const msgsEl = document.getElementById("msgs");
 const statusTxt = document.getElementById("statusTxt");
 const inp = document.getElementById("inp");
 const sendBtn = document.getElementById("sendBtn");
@@ -110,115 +113,152 @@ const addSys = (t) => {
   const d = document.createElement("div");
   d.className = "sys";
   d.textContent = t;
-  msgs.appendChild(d);
-  msgs.scrollTop = msgs.scrollHeight;
+  msgsEl.appendChild(d);
+  msgsEl.scrollTop = msgsEl.scrollHeight;
 };
 const addMsg = (t, me) => {
   const d = document.createElement("div");
   d.className = "m " + (me ? "me" : "them");
   d.textContent = t;
-  msgs.appendChild(d);
-  msgs.scrollTop = msgs.scrollHeight;
+  msgsEl.appendChild(d);
+  msgsEl.scrollTop = msgsEl.scrollHeight;
 };
 
-function lockRoom(rid) {
-  if (connected && roomId === rid) return;
+function makeRoomId(a, b) {
+  const pair = [a, b].sort().join("_");
+  const rand = (crypto.randomUUID?.() || Math.random().toString(36).slice(2, 10)).slice(0, 8);
+  return `r_${pair}_${rand}`;
+}
+
+async function joinRoom(rid) {
+  if (matched && roomId === rid) return;
+  matched = true;
   roomId = rid;
-  connected = true;
-  nextIdx = 0;
-  statusTxt.textContent = "Connected";
-  inp.disabled = false;
-  sendBtn.disabled = false;
-  inp.focus();
-  if (!msgs.querySelector(".sys")) {
-    addSys("Zero history: chat wipes when you leave.");
+
+  if (lobbyCh) {
+    await sb.removeChannel(lobbyCh);
+    lobbyCh = null;
   }
+
+  roomCh = sb.channel("room:" + rid, { config: { broadcast: { self: false } } });
+  roomCh
+    .on("broadcast", { event: "msg" }, ({ payload }) => {
+      if (payload?.from !== uid && payload?.text) addMsg(payload.text, false);
+    })
+    .on("broadcast", { event: "left" }, () => {
+      cleanupChat("Stranger left");
+    })
+    .subscribe((status) => {
+      if (status === "SUBSCRIBED") {
+        statusTxt.textContent = "Connected";
+        inp.disabled = false;
+        sendBtn.disabled = false;
+        inp.focus();
+        addSys("Zero history: chat wipes when you leave.");
+      }
+    });
 }
 
-async function loop() {
-  if (busy) return;
-  busy = true;
-  try {
-    if (!connected) {
-      const p = await fetch(`/api/chat?action=poll&vid=${encodeURIComponent(vid)}&after=0`).then(r => r.json());
-      if (p.status === "active" && p.roomId) {
-        lockRoom(p.roomId);
-        return;
-      }
-
-      const res = await postApi("find");
-      if (res.status === "matched" && res.roomId) {
-        lockRoom(res.roomId);
-      }
-      return;
-    }
-
-    const p = await fetch(
-      `/api/chat?action=poll&vid=${encodeURIComponent(vid)}&after=${nextIdx}`
-    ).then(r => r.json());
-
-    if (typeof p.next === "number") nextIdx = p.next;
-
-    for (const m of (p.msgs || [])) {
-      if (m.from !== vid) addMsg(m.text, false);
-    }
-
-    if (p.status === "left" || p.status === "idle") {
-      connected = false;
-      roomId = null;
-      clearInterval(timer);
-      inp.disabled = true;
-      sendBtn.disabled = true;
-      statusTxt.textContent = "Stranger left";
-      addSys("Chat wiped.");
-    }
-  } finally {
-    busy = false;
-  }
-}
-
-document.getElementById("startBtn").onclick = () => {
-  clearInterval(timer);
-  connected = false;
-  roomId = null;
-  nextIdx = 0;
-  busy = false;
-  lobby.style.display = "none";
-  chatView.style.display = "block";
-  msgs.innerHTML = "";
+async function cleanupChat(reason = "Chat ended") {
+  matched = false;
+  pairingBusy = false;
   inp.disabled = true;
   sendBtn.disabled = true;
-  statusTxt.textContent = "Finding a stranger...";
+  statusTxt.textContent = reason;
+  addSys("Chat wiped.");
 
-  loop();
-  timer = setInterval(loop, 1100);
+  if (roomCh) {
+    await sb.removeChannel(roomCh);
+    roomCh = null;
+  }
+  roomId = null;
+}
+
+async function tryPair() {
+  if (!lobbyCh || matched || pairingBusy) return;
+  pairingBusy = true;
+  try {
+    const state = lobbyCh.presenceState();
+    const peers = Object.keys(state).filter((id) => id !== uid);
+
+    // 1) Check if another peer already invited this uid into a room
+    for (const id of peers) {
+      const meta = state[id]?.[0];
+      if (meta?.inRoom && meta?.target === uid && meta?.roomId) {
+        await lobbyCh.track({ inRoom: true, target: id, roomId: meta.roomId, ts: Date.now() });
+        await joinRoom(meta.roomId);
+        return;
+      }
+    }
+
+    // 2) Otherwise find free peers and let the smaller uid create the room
+    const freePeers = peers
+      .filter((id) => {
+        const meta = state[id]?.[0];
+        return meta && !meta.inRoom;
+      })
+      .sort();
+
+    if (!freePeers.length) return;
+    const peer = freePeers[0];
+
+    if (uid < peer) {
+      const rid = makeRoomId(uid, peer);
+      await lobbyCh.track({ inRoom: true, target: peer, roomId: rid, ts: Date.now() });
+      await joinRoom(rid);
+    }
+  } finally {
+    pairingBusy = false;
+  }
+}
+
+document.getElementById("startBtn").onclick = async () => {
+  if (lobbyCh) {
+    await sb.removeChannel(lobbyCh);
+    lobbyCh = null;
+  }
+  await cleanupChat("Finding a stranger...");
+  msgsEl.innerHTML = "";
+  lobby.style.display = "none";
+  chatView.style.display = "block";
+
+  lobbyCh = sb.channel("lobby:ts", { config: { presence: { key: uid } } });
+  lobbyCh
+    .on("presence", { event: "sync" }, () => {
+      tryPair();
+    })
+    .subscribe(async (status) => {
+      if (status === "SUBSCRIBED") {
+        await lobbyCh.track({ inRoom: false, target: null, roomId: null, ts: Date.now() });
+        await tryPair();
+      }
+    });
 };
 
 document.getElementById("leaveBtn").onclick = async () => {
-  connected = false;
-  clearInterval(timer);
-  await postApi("leave").catch(() => {});
-  roomId = null;
+  if (roomCh && matched) {
+    await roomCh.send({ type: "broadcast", event: "left", payload: { from: uid } });
+  }
+  if (lobbyCh) {
+    await sb.removeChannel(lobbyCh);
+    lobbyCh = null;
+  }
+  await cleanupChat("Left");
   chatView.style.display = "none";
   lobby.style.display = "block";
 };
 
-document.getElementById("reportBtn").onclick = async () => {
-  await postApi("report").catch(() => {});
+document.getElementById("reportBtn").onclick = () => {
   addSys("Reported for safety review.");
 };
 
 document.getElementById("form").onsubmit = async (e) => {
   e.preventDefault();
   const t = inp.value.trim();
-  if (!t || !connected || !roomId) return;
+  if (!t || !matched || !roomCh) return;
   inp.value = "";
-  const res = await postApi("send", { text: t, roomId });
-  if (!res || !res.ok) {
-    addSys("SEND FAIL: " + JSON.stringify(res));
-    return;
-  }
   addMsg(t, true);
+  await roomCh.send({ type: "broadcast", event: "msg", payload: { from: uid, text: t } });
 };
 </script>
 </body>
