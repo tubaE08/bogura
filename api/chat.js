@@ -36,6 +36,7 @@ export default async function handler(req, res) {
     const now = Math.floor(Date.now() / 1000);
 
     if (action === "find") {
+      // 1) Already mapped to an active room?
       const existingRoomId = await redis.get(`map:${vid}`);
       if (existingRoomId) {
         const room = await redis.get(`room:${existingRoomId}`);
@@ -55,6 +56,7 @@ export default async function handler(req, res) {
         await redis.del(`map:${vid}`);
       }
 
+      // 2) Optional "Talk again" handshake
       const token = cleanToken(body.token);
       if (token) {
         const againKey = `again:${token}`;
@@ -75,17 +77,26 @@ export default async function handler(req, res) {
         }
       }
 
-      const peerRaw =
-        typeof redis.getdel === "function"
-          ? await redis.getdel("queue:strangers")
-          : await redis.get("queue:strangers");
+      // 3) FIFO Queue matching using Redis List
+      const queuedKey = `qwait:${vid}`;
+      let peerVid = null;
 
-      const peerVid = peerRaw ? cleanId(peerRaw) : "";
+      for (let i = 0; i < 6; i++) {
+        const candidate = await redis.lpop("queue:strangers");
+        if (!candidate) break;
+        const cleanCand = cleanId(candidate);
+        if (!cleanCand || cleanCand === vid) continue;
 
-      if (peerVid && peerVid !== vid) {
-        if (typeof redis.getdel !== "function") {
-          await redis.del("queue:strangers");
+        const stillWaiting = await redis.get(`qwait:${cleanCand}`);
+        const alreadyMapped = await redis.get(`map:${cleanCand}`);
+        if (stillWaiting && !alreadyMapped) {
+          peerVid = cleanCand;
+          await redis.del(`qwait:${cleanCand}`);
+          break;
         }
+      }
+
+      if (peerVid) {
         const roomId = `room_${crypto.randomBytes(8).toString("hex")}`;
         const pairToken = crypto.randomBytes(10).toString("hex");
         const room = { users: [vid, peerVid], left: [], msgs: [], token: pairToken };
@@ -102,7 +113,14 @@ export default async function handler(req, res) {
         });
       }
 
-      await redis.set("queue:strangers", vid, { ex: 30, nx: true });
+      // 4) Register self in queue once (refresh TTL if already waiting)
+      const alreadyQueued = await redis.get(queuedKey);
+      await redis.set(queuedKey, "1", { ex: 35 });
+      if (!alreadyQueued) {
+        await redis.rpush("queue:strangers", vid);
+        await redis.expire("queue:strangers", 120);
+      }
+
       return res.status(200).json({ ok: true, status: "waiting" });
     }
 
@@ -175,8 +193,7 @@ export default async function handler(req, res) {
     }
 
     if (action === "leave") {
-      const q = await redis.get("queue:strangers");
-      if (String(q) === vid) await redis.del("queue:strangers");
+      await redis.del(`qwait:${vid}`);
 
       if (roomKey) {
         const room = await redis.get(roomKey);
