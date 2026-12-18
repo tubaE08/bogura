@@ -15,6 +15,17 @@ async function readBody(req) {
   return Object.fromEntries(new URLSearchParams(raw).entries());
 }
 
+async function getActiveRoomId(vid) {
+  const rid = cleanId(await redis.get(`map:${vid}`));
+  if (!rid) return null;
+  const meta = await redis.get(`room:${rid}`);
+  if (!meta || meta.left || !Array.isArray(meta.users) || !meta.users.includes(vid)) {
+    await redis.del(`map:${vid}`);
+    return null;
+  }
+  return rid;
+}
+
 export default async function handler(req, res) {
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
@@ -28,53 +39,74 @@ export default async function handler(req, res) {
       return res.status(400).json({ ok: false, error: "missing_vid" });
     }
 
-    // ১) ম্যাচ খোঁজা (Find)
+    // 1) Any two users clicking Start chatting -> instant FIFO pairing
     if (action === "find") {
-      // আগে থেকেই রুমে আছে কি না চেক
-      const existing = await redis.get(`map:${vid}`);
+      const existing = await getActiveRoomId(vid);
       if (existing) {
-        const meta = await redis.get(`room:${existing}`);
-        if (meta && !meta.left) {
-          return res.status(200).json({ ok: true, status: "matched", roomId: existing });
-        }
-        await redis.del(`map:${vid}`);
+        return res.status(200).json({ ok: true, status: "matched", roomId: existing });
       }
 
-      // কিউ থেকে অন্য একজনকে তোলা
-      const rawPeer = await redis.lpop("queue:ts");
-      const peer = rawPeer ? cleanId(rawPeer) : "";
+      // Mark self as alive in queue
+      await redis.set(`alive:${vid}`, "1", { ex: 35 });
 
-      if (peer && peer !== vid) {
-        const peerStillHere = await redis.get(`q:${peer}`);
-        const peerInRoom = await redis.get(`map:${peer}`);
-        if (peerStillHere && !peerInRoom) {
-          const roomId = "r_" + crypto.randomBytes(6).toString("hex");
-          await redis.del(`q:${peer}`);
-          await redis.del(`q:${vid}`);
+      // Pop a valid waiting peer (skip self, dead, or already-mapped peers)
+      let peer = null;
+      for (let i = 0; i < 12; i++) {
+        const raw = await redis.lpop("queue:ts");
+        const cand = raw ? cleanId(raw) : "";
+        if (!cand || cand === vid) continue;
 
-          // রুম মেটাডাটা ও ম্যাপিং (১৫ মিনিট TTL)
-          await redis.set(`room:${roomId}`, { users: [vid, peer], left: false }, { ex: 900 });
-          await redis.set(`map:${vid}`, roomId, { ex: 900 });
-          await redis.set(`map:${peer}`, roomId, { ex: 900 });
-
-          return res.status(200).json({ ok: true, status: "matched", roomId });
+        const alive = await redis.get(`alive:${cand}`);
+        const candRoom = await getActiveRoomId(cand);
+        if (alive && !candRoom) {
+          peer = cand;
+          break;
         }
       }
 
-      // কেউ না থাকলে নিজেকে কিউতে রাখা
-      const inQ = await redis.get(`q:${vid}`);
-      await redis.set(`q:${vid}`, "1", { ex: 30 });
-      if (!inQ) {
+      if (peer) {
+        const roomId = "r_" + crypto.randomBytes(6).toString("hex");
+
+        // Double-check neither got mapped while popping
+        const myRoomNow = await getActiveRoomId(vid);
+        const peerRoomNow = await getActiveRoomId(peer);
+        if (myRoomNow) {
+          await redis.rpush("queue:ts", peer);
+          return res.status(200).json({ ok: true, status: "matched", roomId: myRoomNow });
+        }
+        if (peerRoomNow) {
+          // Re-run find logic by pushing self back only if not queued
+          await redis.rpush("queue:ts", vid);
+          return res.status(200).json({ ok: true, status: "waiting" });
+        }
+
+        await redis.del(`alive:${vid}`);
+        await redis.del(`alive:${peer}`);
+        await redis.del(`queued:${vid}`);
+        await redis.del(`queued:${peer}`);
+
+        await redis.set(`room:${roomId}`, { users: [vid, peer], left: false }, { ex: 900 });
+        await redis.set(`map:${vid}`, roomId, { ex: 900 });
+        await redis.set(`map:${peer}`, roomId, { ex: 900 });
+
+        return res.status(200).json({ ok: true, status: "matched", roomId });
+      }
+
+      // Push self to queue once if not already queued
+      const alreadyQueued = await redis.get(`queued:${vid}`);
+      if (!alreadyQueued) {
+        await redis.set(`queued:${vid}`, "1", { ex: 35 });
         await redis.rpush("queue:ts", vid);
-        await redis.expire("queue:ts", 120);
+        await redis.expire("queue:ts", 180);
       }
+
       return res.status(200).json({ ok: true, status: "waiting" });
     }
 
-    // ২) মেসেজ পাঠানো (Send) — Redis List RPUSH (কখনো ওভাররাইট হবে না)
+    // 2) Send message
     if (action === "send") {
       const text = String(body.text || "").trim().slice(0, 1000);
-      const roomId = cleanId(body.roomId) || cleanId(await redis.get(`map:${vid}`));
+      const roomId = (await getActiveRoomId(vid)) || cleanId(body.roomId);
       if (!roomId || !text) return res.status(200).json({ ok: false });
 
       const meta = await redis.get(`room:${roomId}`);
@@ -87,28 +119,30 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, total });
     }
 
-    // ৩) মেসেজ পড়া (Poll) — Redis List LRANGE
+    // 3) Poll messages & room state
     if (action === "poll") {
       const fromIdx = Math.max(0, Number(req.query.after || 0));
-      const roomId = cleanId(req.query.roomId) || cleanId(await redis.get(`map:${vid}`));
+      const roomId = await getActiveRoomId(vid);
 
       if (!roomId) {
-        return res.status(200).json({ ok: true, status: "idle", msgs: [], next: 0 });
+        return res.status(200).json({ ok: true, status: "idle", roomId: null, msgs: [], next: 0 });
       }
 
       const meta = await redis.get(`room:${roomId}`);
       if (!meta) {
         await redis.del(`map:${vid}`);
-        return res.status(200).json({ ok: true, status: "idle", msgs: [], next: 0 });
+        return res.status(200).json({ ok: true, status: "idle", roomId: null, msgs: [], next: 0 });
       }
 
       const rawList = await redis.lrange(`msgs:${roomId}`, fromIdx, -1);
-      const msgs = (rawList || []).map((item) => {
-        if (typeof item === "string") {
-          try { return JSON.parse(item); } catch { return null; }
-        }
-        return item;
-      }).filter(Boolean);
+      const msgs = (rawList || [])
+        .map((item) => {
+          if (typeof item === "string") {
+            try { return JSON.parse(item); } catch { return null; }
+          }
+          return item;
+        })
+        .filter(Boolean);
 
       return res.status(200).json({
         ok: true,
@@ -119,15 +153,20 @@ export default async function handler(req, res) {
       });
     }
 
-    // ৪) বের হয়ে যাওয়া (Leave)
+    // 4) Leave room & cleanup
     if (action === "leave") {
-      await redis.del(`q:${vid}`);
-      const roomId = cleanId(body.roomId) || cleanId(await redis.get(`map:${vid}`));
+      await redis.del(`alive:${vid}`);
+      await redis.del(`queued:${vid}`);
+
+      const roomId = cleanId(await redis.get(`map:${vid}`)) || cleanId(body.roomId);
       if (roomId) {
         const meta = await redis.get(`room:${roomId}`);
-        if (meta) {
+        if (meta && Array.isArray(meta.users)) {
           meta.left = true;
           await redis.set(`room:${roomId}`, meta, { ex: 120 });
+          for (const u of meta.users) {
+            await redis.del(`map:${u}`);
+          }
         }
         await redis.del(`msgs:${roomId}`);
       }
@@ -135,9 +174,9 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // ৫) রিপোর্ট (Report)
+    // 5) Report last messages
     if (action === "report") {
-      const roomId = cleanId(body.roomId) || cleanId(await redis.get(`map:${vid}`));
+      const roomId = (await getActiveRoomId(vid)) || cleanId(body.roomId);
       if (roomId) {
         const rawList = await redis.lrange(`msgs:${roomId}`, -25, -1);
         const repId = `report:${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
