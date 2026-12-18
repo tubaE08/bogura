@@ -83,15 +83,19 @@
   </div>
 
 <script>
-const vid = sessionStorage.getItem("ts_vid") || ("v_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36));
+// Unique per-tab session ID so any two tabs/devices match cleanly
+const vid =
+  sessionStorage.getItem("ts_vid") ||
+  ("u_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now().toString(36));
 sessionStorage.setItem("ts_vid", vid);
 
-let roomId = null, nextIdx = 0, timer = null, connected = false;
+let roomId = null, nextIdx = 0, timer = null, connected = false, busy = false;
 
-const postApi = (action, data = {}) => fetch("/api/chat?action=" + action, {
-  method: "POST",
-  body: new URLSearchParams({ vid, ...(roomId ? { roomId } : {}), ...data })
-}).then(r => r.json());
+const postApi = (action, data = {}) =>
+  fetch("/api/chat?action=" + encodeURIComponent(action), {
+    method: "POST",
+    body: new URLSearchParams({ vid, ...(roomId ? { roomId } : {}), ...data })
+  }).then(r => r.json());
 
 const lobby = document.getElementById("lobby");
 const chatView = document.getElementById("chatView");
@@ -102,10 +106,23 @@ const sendBtn = document.getElementById("sendBtn");
 
 document.getElementById("themeBtn").onclick = () => document.body.classList.toggle("light");
 
-const addSys = (t) => { const d = document.createElement("div"); d.className = "sys"; d.textContent = t; msgs.appendChild(d); msgs.scrollTop = msgs.scrollHeight; };
-const addMsg = (t, me) => { const d = document.createElement("div"); d.className = "m " + (me ? "me" : "them"); d.textContent = t; msgs.appendChild(d); msgs.scrollTop = msgs.scrollHeight; };
+const addSys = (t) => {
+  const d = document.createElement("div");
+  d.className = "sys";
+  d.textContent = t;
+  msgs.appendChild(d);
+  msgs.scrollTop = msgs.scrollHeight;
+};
+const addMsg = (t, me) => {
+  const d = document.createElement("div");
+  d.className = "m " + (me ? "me" : "them");
+  d.textContent = t;
+  msgs.appendChild(d);
+  msgs.scrollTop = msgs.scrollHeight;
+};
 
-function onMatched(rid) {
+function lockRoom(rid) {
+  if (connected && roomId === rid) return;
   roomId = rid;
   connected = true;
   nextIdx = 0;
@@ -113,63 +130,84 @@ function onMatched(rid) {
   inp.disabled = false;
   sendBtn.disabled = false;
   inp.focus();
-  addSys("Zero history: chat wipes when you leave.");
+  if (!msgs.querySelector(".sys")) {
+    addSys("Zero history: chat wipes when you leave.");
+  }
 }
 
 async function loop() {
-  if (!connected) {
-    const res = await postApi("find");
-    if (res.status === "matched" && res.roomId) {
-      onMatched(res.roomId);
+  if (busy) return;
+  busy = true;
+  try {
+    if (!connected) {
+      // First check if already mapped by another user's find
+      const p = await fetch(`/api/chat?action=poll&vid=${encodeURIComponent(vid)}&after=0`).then(r => r.json());
+      if (p.status === "active" && p.roomId) {
+        lockRoom(p.roomId);
+        return;
+      }
+
+      const res = await postApi("find");
+      if (res.status === "matched" && res.roomId) {
+        lockRoom(res.roomId);
+      }
       return;
     }
-    const p = await fetch(`/api/chat?action=poll&vid=${encodeURIComponent(vid)}&after=0`).then(r => r.json());
-    if (p.status === "active" && p.roomId) {
-      onMatched(p.roomId);
+
+    const p = await fetch(
+      `/api/chat?action=poll&vid=${encodeURIComponent(vid)}&after=${nextIdx}`
+    ).then(r => r.json());
+
+    if (typeof p.next === "number") nextIdx = p.next;
+
+    for (const m of (p.msgs || [])) {
+      if (m.from !== vid) addMsg(m.text, false);
     }
-    return;
-  }
 
-  const p = await fetch(`/api/chat?action=poll&vid=${encodeURIComponent(vid)}&roomId=${encodeURIComponent(roomId)}&after=${nextIdx}`).then(r => r.json());
-  if (typeof p.next === "number") nextIdx = p.next;
-
-  for (const m of (p.msgs || [])) {
-    if (m.from !== vid) addMsg(m.text, false);
-  }
-
-  if (p.status === "left" || p.status === "idle") {
-    connected = false;
-    clearInterval(timer);
-    inp.disabled = true;
-    sendBtn.disabled = true;
-    statusTxt.textContent = "Stranger left";
-    addSys("Chat wiped.");
+    if (p.status === "left" || p.status === "idle") {
+      connected = false;
+      roomId = null;
+      clearInterval(timer);
+      inp.disabled = true;
+      sendBtn.disabled = true;
+      statusTxt.textContent = "Stranger left";
+      addSys("Chat wiped.");
+    }
+  } finally {
+    busy = false;
   }
 }
 
-document.getElementById("startBtn").onclick = () => {
+document.getElementById("startBtn").onclick = async () => {
   clearInterval(timer);
-  connected = false; roomId = null; nextIdx = 0;
+  connected = false;
+  roomId = null;
+  nextIdx = 0;
+  busy = false;
   lobby.style.display = "none";
   chatView.style.display = "block";
   msgs.innerHTML = "";
-  inp.disabled = true; sendBtn.disabled = true;
+  inp.disabled = true;
+  sendBtn.disabled = true;
   statusTxt.textContent = "Finding a stranger...";
+
+  // Clear any leftover room mapping before starting fresh
+  await postApi("leave").catch(() => {});
   loop();
-  timer = setInterval(loop, 1200);
+  timer = setInterval(loop, 1100);
 };
 
 document.getElementById("leaveBtn").onclick = async () => {
   connected = false;
   clearInterval(timer);
-  await postApi("leave");
+  await postApi("leave").catch(() => {});
   roomId = null;
   chatView.style.display = "none";
   lobby.style.display = "block";
 };
 
 document.getElementById("reportBtn").onclick = async () => {
-  await postApi("report");
+  await postApi("report").catch(() => {});
   addSys("Reported for safety review.");
 };
 
@@ -179,7 +217,7 @@ document.getElementById("form").onsubmit = async (e) => {
   if (!t || !connected || !roomId) return;
   inp.value = "";
   addMsg(t, true);
-  await postApi("send", { text: t });
+  await postApi("send", { text: t, roomId });
 };
 </script>
 </body>
