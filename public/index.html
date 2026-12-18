@@ -144,8 +144,8 @@
   </div>
 
 <script>
-const vid = localStorage.getItem("ts_vid") || (crypto.randomUUID ? crypto.randomUUID() : "v_" + Math.random().toString(36).slice(2));
-localStorage.setItem("ts_vid", vid);
+const vid = sessionStorage.getItem("ts_vid") || (crypto.randomUUID ? crypto.randomUUID() : "v_" + Math.random().toString(36).slice(2));
+sessionStorage.setItem("ts_vid", vid);
 
 let findTimer = null, pollTimer = null, lastSeq = 0, connected = false, pairToken = null;
 
@@ -178,6 +178,14 @@ async function poll() {
   for (const m of (r.msgs || [])) {
     lastSeq = Math.max(lastSeq, m.seq);
     addMsg(m.text, false);
+  }
+  if (r.status === "idle") {
+    connected = false;
+    clearInterval(pollTimer);
+    inp.disabled = true; sendBtn.disabled = true;
+    statusTxt.textContent = "Chat wiped";
+    addSys("Chat history wiped.");
+    return;
   }
   if (r.partnerLeft) {
     connected = false;
