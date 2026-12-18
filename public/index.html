@@ -85,8 +85,8 @@
 <script type="module">
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-const SUPABASE_URL = "https://wired-garfish-203090.upstash.io";
-const SUPABASE_ANON_KEY = "gQAAAAAAAxlSAAIgcDE5MjkzNDE2MWRmYzE0YmViOWViOGExMTQ1ZmJhYjY2NA";
+const SUPABASE_URL = "https://vjckftbfqwurhjrupnrj.supabase.co";
+const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZqY2tmdGJmcXd1cmhqcnVwbnJqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc2MjI2MTQsImV4cCI6MjExMzE5ODYxNH0.rjmAk4s6g7pWPggrv3NkQapg9dyJAKTL1hpXTrtsiVs";
 const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 const uid =
@@ -94,11 +94,12 @@ const uid =
   ("u_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now().toString(36));
 sessionStorage.setItem("ts_uid", uid);
 
-let lobbyCh = null;
-let roomCh = null;
 let roomId = null;
 let matched = false;
-let pairingBusy = false;
+let matchTimer = null;
+let msgSub = null;
+let queueSub = null;
+const seenIds = new Set();
 
 const lobby = document.getElementById("lobby");
 const chatView = document.getElementById("chatView");
@@ -124,126 +125,145 @@ const addMsg = (t, me) => {
   msgsEl.scrollTop = msgsEl.scrollHeight;
 };
 
-function makeRoomId(a, b) {
-  const pair = [a, b].sort().join("_");
-  const rand = (crypto.randomUUID?.() || Math.random().toString(36).slice(2, 10)).slice(0, 8);
-  return `r_${pair}_${rand}`;
+async function clearSubs() {
+  clearInterval(matchTimer);
+  matchTimer = null;
+  if (msgSub) { await sb.removeChannel(msgSub); msgSub = null; }
+  if (queueSub) { await sb.removeChannel(queueSub); queueSub = null; }
 }
 
-async function joinRoom(rid) {
+async function openRoom(rid) {
   if (matched && roomId === rid) return;
   matched = true;
   roomId = rid;
+  clearInterval(matchTimer);
+  if (queueSub) { await sb.removeChannel(queueSub); queueSub = null; }
 
-  if (lobbyCh) {
-    await sb.removeChannel(lobbyCh);
-    lobbyCh = null;
-  }
+  seenIds.clear();
+  statusTxt.textContent = "Connected";
+  inp.disabled = false;
+  sendBtn.disabled = false;
+  inp.focus();
+  addSys("Zero history: chat wipes when you leave.");
 
-  roomCh = sb.channel("room:" + rid, { config: { broadcast: { self: false } } });
-  roomCh
-    .on("broadcast", { event: "msg" }, ({ payload }) => {
-      if (payload?.from !== uid && payload?.text) addMsg(payload.text, false);
+  msgSub = sb
+    .channel("msgs:" + rid)
+    .on("postgres_changes", { event: "INSERT", schema: "public", table: "ts_msgs", filter: `room_id=eq.${rid}` }, (payload) => {
+      const row = payload.new;
+      if (!row || seenIds.has(row.id)) return;
+      seenIds.add(row.id);
+      if (row.sender_uid !== uid) addMsg(row.body, false);
     })
-    .on("broadcast", { event: "left" }, () => {
-      cleanupChat("Stranger left");
-    })
-    .subscribe((status) => {
-      if (status === "SUBSCRIBED") {
-        statusTxt.textContent = "Connected";
-        inp.disabled = false;
-        sendBtn.disabled = false;
-        inp.focus();
-        addSys("Zero history: chat wipes when you leave.");
-      }
-    });
+    .subscribe();
 }
 
-async function cleanupChat(reason = "Chat ended") {
-  matched = false;
-  pairingBusy = false;
-  inp.disabled = true;
-  sendBtn.disabled = true;
-  statusTxt.textContent = reason;
-  addSys("Chat wiped.");
+async function checkMatchOnce() {
+  if (matched) return;
 
-  if (roomCh) {
-    await sb.removeChannel(roomCh);
-    roomCh = null;
+  const { data: me } = await sb.from("ts_queue").select("*").eq("uid", uid).maybeSingle();
+  if (me?.status === "matched" && me.room_id) {
+    await openRoom(me.room_id);
+    return;
   }
-  roomId = null;
-}
 
-async function tryPair() {
-  if (!lobbyCh || matched || pairingBusy) return;
-  pairingBusy = true;
-  try {
-    const state = lobbyCh.presenceState();
-    const peers = Object.keys(state).filter((id) => id !== uid);
+  const cutoff = new Date(Date.now() - 45000).toISOString();
+  const { data: waiters } = await sb
+    .from("ts_queue")
+    .select("*")
+    .eq("status", "waiting")
+    .neq("uid", uid)
+    .gte("updated_at", cutoff)
+    .order("updated_at", { ascending: true })
+    .limit(1);
 
-    // 1) Check if another peer already invited this uid into a room
-    for (const id of peers) {
-      const meta = state[id]?.[0];
-      if (meta?.inRoom && meta?.target === uid && meta?.roomId) {
-        await lobbyCh.track({ inRoom: true, target: id, roomId: meta.roomId, ts: Date.now() });
-        await joinRoom(meta.roomId);
-        return;
-      }
-    }
+  const peer = waiters?.[0];
+  if (!peer) return;
 
-    // 2) Otherwise find free peers and let the smaller uid create the room
-    const freePeers = peers
-      .filter((id) => {
-        const meta = state[id]?.[0];
-        return meta && !meta.inRoom;
-      })
-      .sort();
+  const rid = "r_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now().toString(36);
+  const now = new Date().toISOString();
 
-    if (!freePeers.length) return;
-    const peer = freePeers[0];
+  const { data: claimed } = await sb
+    .from("ts_queue")
+    .update({ status: "matched", room_id: rid, peer_uid: uid, updated_at: now })
+    .eq("uid", peer.uid)
+    .eq("status", "waiting")
+    .select()
+    .maybeSingle();
 
-    if (uid < peer) {
-      const rid = makeRoomId(uid, peer);
-      await lobbyCh.track({ inRoom: true, target: peer, roomId: rid, ts: Date.now() });
-      await joinRoom(rid);
-    }
-  } finally {
-    pairingBusy = false;
-  }
+  if (!claimed) return;
+
+  await sb.from("ts_queue").upsert({
+    uid,
+    status: "matched",
+    room_id: rid,
+    peer_uid: peer.uid,
+    updated_at: now
+  });
+
+  await openRoom(rid);
 }
 
 document.getElementById("startBtn").onclick = async () => {
-  if (lobbyCh) {
-    await sb.removeChannel(lobbyCh);
-    lobbyCh = null;
-  }
-  await cleanupChat("Finding a stranger...");
+  await clearSubs();
+  matched = false;
+  roomId = null;
+  inp.disabled = true;
+  sendBtn.disabled = true;
   msgsEl.innerHTML = "";
   lobby.style.display = "none";
   chatView.style.display = "block";
+  statusTxt.textContent = "Finding a stranger...";
 
-  lobbyCh = sb.channel("lobby:ts", { config: { presence: { key: uid } } });
-  lobbyCh
-    .on("presence", { event: "sync" }, () => {
-      tryPair();
-    })
-    .subscribe(async (status) => {
-      if (status === "SUBSCRIBED") {
-        await lobbyCh.track({ inRoom: false, target: null, roomId: null, ts: Date.now() });
-        await tryPair();
+  const now = new Date().toISOString();
+  const { error } = await sb.from("ts_queue").upsert({
+    uid,
+    status: "waiting",
+    room_id: null,
+    peer_uid: null,
+    updated_at: now
+  });
+
+  if (error) {
+    addSys("DB error: " + error.message);
+    return;
+  }
+
+  queueSub = sb
+    .channel("q:" + uid)
+    .on("postgres_changes", { event: "*", schema: "public", table: "ts_queue", filter: `uid=eq.${uid}` }, (payload) => {
+      const row = payload.new;
+      if (row?.status === "matched" && row.room_id && !matched) {
+        openRoom(row.room_id);
+      } else if (matched && (!row || row.status === "left")) {
+        matched = false;
+        inp.disabled = true;
+        sendBtn.disabled = true;
+        statusTxt.textContent = "Stranger left";
+        addSys("Chat wiped.");
       }
-    });
+    })
+    .subscribe();
+
+  await checkMatchOnce();
+  matchTimer = setInterval(async () => {
+    if (matched) return;
+    await sb.from("ts_queue").update({ updated_at: new Date().toISOString() }).eq("uid", uid).eq("status", "waiting");
+    await checkMatchOnce();
+  }, 1500);
 };
 
 document.getElementById("leaveBtn").onclick = async () => {
-  if (roomCh && matched) {
-    await roomCh.send({ type: "broadcast", event: "left", payload: { from: uid } });
+  const rid = roomId;
+  matched = false;
+  roomId = null;
+  await clearSubs();
+
+  if (rid) {
+    await sb.from("ts_queue").update({ status: "left", updated_at: new Date().toISOString() }).eq("room_id", rid);
+    await sb.from("ts_msgs").delete().eq("room_id", rid);
   }
-  if (lobbyCh) {
-    await sb.removeChannel(lobbyCh);
-    lobbyCh = null;
-  }
-  await cleanupChat("Left");
+  await sb.from("ts_queue").delete().eq("uid", uid);
+
   chatView.style.display = "none";
   lobby.style.display = "block";
 };
@@ -255,10 +275,21 @@ document.getElementById("reportBtn").onclick = () => {
 document.getElementById("form").onsubmit = async (e) => {
   e.preventDefault();
   const t = inp.value.trim();
-  if (!t || !matched || !roomCh) return;
+  if (!t || !matched || !roomId) return;
   inp.value = "";
   addMsg(t, true);
-  await roomCh.send({ type: "broadcast", event: "msg", payload: { from: uid, text: t } });
+
+  const { data, error } = await sb
+    .from("ts_msgs")
+    .insert({ room_id: roomId, sender_uid: uid, body: t })
+    .select()
+    .single();
+
+  if (error) {
+    addSys("Send error: " + error.message);
+  } else if (data?.id) {
+    seenIds.add(data.id);
+  }
 };
 </script>
 </body>
